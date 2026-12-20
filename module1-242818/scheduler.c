@@ -44,7 +44,7 @@ static void *dispatcher(void *arg){
       Job *j=&jobs[i];
       if(j->state!='Q'||j->retry>now())continue;
       if(!pick||j->boost>pick->boost||
-        (j->boost==pick->boost&&sjf&&j->p.ms<pick->p.ms))pick=j;
+        (!j->boost&&!pick->boost&&sjf&&j->p.ms<pick->p.ms))pick=j;
     }
     if(pick&&sem_trywait(&slots)==0){
       pick->p.best=best;
@@ -89,21 +89,43 @@ static void command(char *line){
   if(sscanf(line,"add %d %d %d %d %d",&a,&b,&c,&d,&e)==5){
     if(a<1||a>100||count+a>=MAX||b<1||b>50||c<1||c>51200||
        d<0||d>600000||e<1||e>10){puts("ERROR invalid request or job limit");return;}
-    int fd[2];if(pipe2(fd,O_CLOEXEC))return;
+    int fd[2];if(pipe2(fd,O_CLOEXEC)){
+      puts("ERROR cannot create generator pipe");return;
+    }
     char args[5][16];int values[]={a,b,c,d,e};
     for(int k=0;k<5;k++)snprintf(args[k],16,"%d",values[k]);
     int pid=fork();
+    if(pid<0){
+      close(fd[0]);close(fd[1]);
+      puts("ERROR cannot fork job generator");return;
+    }
     if(!pid){
-      dup2(fd[1],1);
+      if(dup2(fd[1],STDOUT_FILENO)<0)_exit(126);
       execl("./build/job_generator","job_generator",args[0],args[1],args[2],args[3],args[4],(char*)0);
       _exit(127);
     }
-    close(fd[1]);Packet p;
-    while(read(fd[0],&p,sizeof p)==sizeof p){
+    close(fd[1]);
+    // Stage a whole batch before assigning IDs or notifying the GUI.
+    Packet batch[100];
+    size_t used=0,expected=(size_t)a*sizeof(Packet);
+    while(used<expected){
+      ssize_t n=read(fd[0],(char*)batch+used,expected-used);
+      if(n<0&&errno==EINTR)continue;
+      if(n<=0)break;
+      used+=(size_t)n;
+    }
+    close(fd[0]);
+    int result=0,child;
+    do { child=waitpid(pid,&result,0); } while(child<0&&errno==EINTR);
+    if(child!=pid||!WIFEXITED(result)||WEXITSTATUS(result)||used!=expected){
+      puts("ERROR generator failed or incomplete batch, no jobs queued");
+      return;
+    }
+    for(int k=0;k<a;k++){
+      Packet p=batch[k];
       p.id=++count;jobs[count]=(Job){.p=p,.queued=now(),.state='Q'};
       printf("JOB %d %d %d %d %d\n",count,p.cpu,p.ram,p.ms,p.prio);
     }
-    close(fd[0]);if(pid>0)waitpid(pid,NULL,0);
   }else if(sscanf(line,"policy %d %d",&a,&b)==2){sjf=a;best=b;}
   else if(sscanf(line,"drain %d",&a)==1&&a>=0&&a<N&&!drain[a]){
     if(transmit((Packet){.type='D',.node=a})){
@@ -145,8 +167,9 @@ int main(void){
       if(fgets(line,sizeof line,stdin))command(line);
       else stop=1;
     }
-    if(!paused&&waitpid(node,NULL,WNOHANG)==node){
-      node=-1;paused=1;puts("PAUSED node daemon offline");
+    if(node>0&&waitpid(node,NULL,WNOHANG)==node){
+      node=-1;if(!paused)puts("PAUSED node daemon offline");
+      paused=1;
     }
     pthread_mutex_unlock(&mutex);
   }

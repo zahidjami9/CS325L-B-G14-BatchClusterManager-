@@ -77,7 +77,37 @@ def drain(n):
         assert moves==starts=={a[1] for a in first}
         return elapsed
 
+def generator_failure():
+    # Use an isolated build folder so the actual executables stay intact.
+    import tempfile
+    root = Path.cwd()
+    with tempfile.TemporaryDirectory() as tmp:
+        build = Path(tmp)/'build'
+        build.mkdir()
+        for name in ('scheduler','node_agent','task_worker'):
+            (build/name).symlink_to(root/'build'/name)
+        os.chdir(tmp)
+        try:
+            with Engine() as e:
+                for failure in ('missing','truncated'):
+                    if failure=='truncated':
+                        (build/'job_generator').symlink_to('/bin/true')
+                    e.send('add 2 1 512 500 5')
+                    while True:
+                        event = e.events.get(timeout=5)
+                        if event[0]!='NODE':
+                            break
+                    assert event[:2]==['ERROR','generator'],event
+                (build/'job_generator').unlink()
+                (build/'job_generator').symlink_to(root/'build/job_generator')
+                e.send('add 100 1 512 500 5')
+                assert [int(e.next('JOB')[1]) for _ in range(100)]==list(range(1,101))
+        finally:
+            os.chdir(root)
+
 def verify():
+    generator_failure()
+    print('Generator failure and batch recovery passed')
     fcfs,sjf = waiting(20,0),waiting(20,1)
     print('Average wait (ms)',fcfs,sjf)
     assert sjf<fcfs
