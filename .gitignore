@@ -1,0 +1,12 @@
+build/
+*.o
+*.d
+*.img
+*.sym
+*.asm
+__pycache__/
+*.pro.user
+moc_*
+ui_*
+results.tmp
+

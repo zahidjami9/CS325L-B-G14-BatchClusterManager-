@@ -1,0 +1,244 @@
+diff --git a/xv6/Makefile b/xv6/Makefile
+index a26f3db..85752ac 100644
+--- a/xv6/Makefile
++++ b/xv6/Makefile
+@@ -150,6 +150,8 @@ UPROGS=\
+ 	$U/_logstress\
+ 	$U/_forphan\
+ 	$U/_dorphan\
++	$U/_priotest\
++	$U/_nodetest\
+ 	$U/_sync\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+diff --git a/xv6/kernel/kalloc.c b/xv6/kernel/kalloc.c
+index 2fcec38..b3c845b 100644
+--- a/xv6/kernel/kalloc.c
++++ b/xv6/kernel/kalloc.c
+@@ -80,3 +80,14 @@ kalloc(void)
+     memset((char *)r, 5, PGSIZE); // fill with junk
+   return (void *)r;
+ }
++
++int
++freepages(void)
++{
++  int count = 0;
++  acquire(&kmem.lock);
++  for (struct run *r = kmem.freelist; r; r = r->next)
++    count++;
++  release(&kmem.lock);
++  return count;
++}
+diff --git a/xv6/kernel/nodestat.h b/xv6/kernel/nodestat.h
+new file mode 100644
+index 0000000..b7d2680
+--- /dev/null
++++ b/xv6/kernel/nodestat.h
+@@ -0,0 +1 @@
++struct nodestat { int processes; uint uptime; int freepages; };
+diff --git a/xv6/kernel/proc.c b/xv6/kernel/proc.c
+index 31f23a3..8791974 100644
+--- a/xv6/kernel/proc.c
++++ b/xv6/kernel/proc.c
+@@ -123,6 +123,7 @@ allocproc(void)
+ 
+ found:
+   p->pid = allocpid();
++  p->priority = 1;
+   p->state = USED;
+ 
+   // Allocate a trapframe page.
+@@ -355,6 +356,7 @@ kexit(int status)
+   acquire(&p->lock);
+ 
+   p->xstate = status;
++  p->priority = 0;
+   p->state = ZOMBIE;
+ 
+   release(&wait_lock);
+@@ -428,6 +430,7 @@ kwait(uint64 addr)
+ void
+ scheduler(void)
+ {
++  int cursor = 0;
+   struct proc *p;
+   struct cpu *c = mycpu();
+ 
+@@ -441,8 +444,21 @@ scheduler(void)
+     intr_on();
+     intr_off();
+ 
+-    int found = 0;
+-    for (p = proc; p < &proc[NPROC]; p++) {
++    // Sample under one lock at a time, then recheck the winner.
++    int found = 0, winner = -1, high = 0;
++    for (int k = 0; k < NPROC; k++) {
++      int index = (cursor + k) % NPROC;
++      p = &proc[index];
++      acquire(&p->lock);
++      if (p->state == RUNNABLE && p->priority > high) {
++        high = p->priority;
++        winner = index;
++      }
++      release(&p->lock);
++    }
++    if (winner >= 0) {
++      cursor = (winner + 1) % NPROC;
++      p = &proc[winner];
+       acquire(&p->lock);
+       if (p->state == RUNNABLE) {
+         // Switch to chosen process.  It is the process's job
+@@ -701,3 +717,45 @@ procdump(void)
+     printk("\n");
+   }
+ }
++
++#include "nodestat.h"
++extern int freepages(void);
++
++uint64
++sys_setjobprio(void)
++{
++  int pid, value;
++  argint(0, &pid);
++  argint(1, &value);
++  if (value < 1 || value > 10)
++    return -1;
++  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
++    acquire(&p->lock);
++    if (p->pid == pid && p->state != UNUSED && p->state != ZOMBIE) {
++      p->priority = value;
++      release(&p->lock);
++      return 0;
++    }
++    release(&p->lock);
++  }
++  return -1;
++}
++
++uint64
++sys_getnodeinfo(void)
++{
++  uint64 addr;
++  argaddr(0, &addr);
++  struct nodestat st = {0};
++  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
++    acquire(&p->lock);
++    if (p->state != UNUSED && p->state != ZOMBIE)
++      st.processes++;
++    release(&p->lock);
++  }
++  acquire(&tickslock);
++  st.uptime = ticks;
++  release(&tickslock);
++  st.freepages = freepages();
++  return copyout(myproc()->pagetable, myproc()->sz, addr, (char *)&st, sizeof st);
++}
+diff --git a/xv6/kernel/proc.h b/xv6/kernel/proc.h
+index 5603697..76befdb 100644
+--- a/xv6/kernel/proc.h
++++ b/xv6/kernel/proc.h
+@@ -87,6 +87,7 @@ struct proc {
+   void *chan;           // If non-zero, sleeping on chan
+   int killed;           // If non-zero, have been killed
+   int xstate;           // Exit status to be returned to parent's wait
++  int priority;
+   int pid;              // Process ID
+ 
+   // wait_lock must be held when using this:
+diff --git a/xv6/kernel/syscall.c b/xv6/kernel/syscall.c
+index 1800f20..b742395 100644
+--- a/xv6/kernel/syscall.c
++++ b/xv6/kernel/syscall.c
+@@ -102,6 +102,8 @@ extern uint64 sys_unlink(void);
+ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
++extern uint64 sys_setjobprio(void);
++extern uint64 sys_getnodeinfo(void);
+ extern uint64 sys_sync(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+@@ -129,6 +131,8 @@ static uint64 (*syscalls[])(void) = {
+   [SYS_link]    = sys_link,
+   [SYS_mkdir]   = sys_mkdir,
+   [SYS_close]   = sys_close,
++  [SYS_setjobprio] = sys_setjobprio,
++  [SYS_getnodeinfo] = sys_getnodeinfo,
+   [SYS_sync]    = sys_sync,
+   // clang-format on
+ };
+diff --git a/xv6/kernel/syscall.h b/xv6/kernel/syscall.h
+index 5a4a39f..68e6877 100644
+--- a/xv6/kernel/syscall.h
++++ b/xv6/kernel/syscall.h
+@@ -21,3 +21,5 @@
+ #define SYS_mkdir  20
+ #define SYS_close  21
+ #define SYS_sync   22
++#define SYS_setjobprio 23
++#define SYS_getnodeinfo 24
+diff --git a/xv6/user/nodetest.c b/xv6/user/nodetest.c
+new file mode 100644
+index 0000000..cae96c9
+--- /dev/null
++++ b/xv6/user/nodetest.c
+@@ -0,0 +1,18 @@
++#include "kernel/types.h"
++#include "kernel/nodestat.h"
++#include "user/user.h"
++int main(void){
++  struct nodestat a, b;
++  if (getnodeinfo(&a) || a.freepages <= 0) exit(1);
++  int pid = fork();
++  if (pid < 0) exit(1);
++  if (!pid) { pause(20); exit(0); }
++  pause(2);
++  int rc = getnodeinfo(&b);
++  wait(0);
++  if (rc || b.processes <= a.processes || b.uptime <= a.uptime ||
++      b.freepages >= a.freepages) exit(1);
++  printf("processes %d ticks %d pages %d\n", b.processes, b.uptime, b.freepages);
++  printf("nodetest PASS\n");
++  exit(0);
++}
+diff --git a/xv6/user/priotest.c b/xv6/user/priotest.c
+new file mode 100644
+index 0000000..3dbda4a
+--- /dev/null
++++ b/xv6/user/priotest.c
+@@ -0,0 +1,11 @@
++#include "kernel/types.h"
++#include "kernel/nodestat.h"
++#include "user/user.h"
++int main(void){
++  int pid = getpid();
++  if (setjobprio(pid, 10) || setjobprio(pid, 0) != -1 ||
++      setjobprio(pid, 11) != -1 || setjobprio(-1, 1) != -1 ||
++      setjobprio(pid, 1)) exit(1);
++  printf("priotest PASS\n");
++  exit(0);
++}
+diff --git a/xv6/user/user.h b/xv6/user/user.h
+index 29aad59..71ebafc 100644
+--- a/xv6/user/user.h
++++ b/xv6/user/user.h
+@@ -48,3 +48,7 @@ void printf(const char *, ...) __attribute__((format(printf, 1, 2)));
+ // umalloc.c
+ void *malloc(uint);
+ void free(void *);
++
++struct nodestat;
++int setjobprio(int,int);
++int getnodeinfo(struct nodestat *);
+diff --git a/xv6/user/usys.pl b/xv6/user/usys.pl
+index 4d054e8..a709c72 100755
+--- a/xv6/user/usys.pl
++++ b/xv6/user/usys.pl
+@@ -43,3 +43,5 @@ entry("sbrk");
+ entry("pause");
+ entry("uptime");
+ entry("sync");
++entry("setjobprio");
++entry("getnodeinfo");
